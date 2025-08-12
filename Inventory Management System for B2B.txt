@@ -1,0 +1,445 @@
+Inventory Management System for B2B SaaS
+Overview
+You're joining a team building "StockFlow" - a B2B inventory management platform. Small
+businesses use it to track products across multiple warehouses and manage supplier
+relationships.
+Time Allocation
+● Take-Home Portion: 90 minutes maximum
+● Live Discussion: 30-45 minutes (scheduled separately)
+
+Part 1: Code Review & Debugging (30 minutes)
+
+ 1. Identify Issues
+ Technical & Business Logic Issues 
+
+
+1.Issue: Product model includes warehouse_id
+Type:Business logic
+Description:A product can exist in multiple warehouses, so warehouse_id shouldn't be part of the Product model.
+
+2.Issue: No SKU uniqueness check
+Type:Business rule
+Description: SKUs must be unique. The code doesn't validate or enforce this constraint before committing.
+
+3.Issue:No input validation or error handling
+Type: Technical
+If any required key is missing or malformed, the API will raise a server error (500).
+
+4.Issue: Price data type not validated
+Type: Technical
+Description: price can be a string or a non-numeric value — this may break DB inserts or calculations later.
+
+5.Issue: initial_quantity is used but not checked for presence
+Type: Technical
+Description: If initial_quantity is missing, it raises a KeyError.
+
+6.Issue: Multiple commits instead of one
+Type: Technical
+Description: Calling db.session.commit() twice (once for product, once for inventory) is risky — it can cause inconsistencies if the second one fails.
+
+7.Issue: No uniqueness check on Inventory for (product_id, warehouse_id)
+Type: Business rule
+Description: Same product in same warehouse might be added multiple times, leading to duplication.
+
+8.Issue: No response code or content type specified
+Type: Technical
+Description: Should return proper HTTP status (e.g. 201) and ensure JSON response headers.
+
+
+
+2. Explain Impact of Each Issue
+
+Issue	Impact
+1. Product having warehouse_id causes poor data modeling, and you can’t track a product across warehouses.	
+2. Duplicate SKUs can break downstream systems that assume uniqueness.	
+3. Missing or bad data (e.g. no name, or non-numeric price) will crash the server or lead to bad records.	
+4. Price as string or improperly parsed decimal will fail or cause math errors.	
+5. Missing initial_quantity leads to server error (KeyError).	
+6. Multiple commits can lead to partially saved data — product saved, inventory not (or vice versa).	
+7. Duplicates in inventory for same product + warehouse breaks inventory tracking logic.	
+8. API consumers get unclear responses or incorrect HTTP behavior.
+
+
+3.Corrected Version + Explanation
+
+from flask import request, jsonify
+from sqlalchemy.exc import IntegrityError
+from decimal import Decimal, InvalidOperation
+
+@app.route('/api/products', methods=['POST'])
+def create_product():
+    data = request.get_json()
+
+    # Required fields validation
+    required_fields = ['name', 'sku', 'price', 'warehouse_id', 'initial_quantity']
+    missing_fields = [field for field in required_fields if field not in data]
+    if missing_fields:
+        return jsonify({"error": f"Missing fields: {', '.join(missing_fields)}"}), 400
+
+    # SKU uniqueness check
+    existing = Product.query.filter_by(sku=data['sku']).first()
+    if existing:
+        return jsonify({"error": "SKU must be unique"}), 409
+
+    # Price validation
+    try:
+        price = Decimal(str(data['price']))
+        if price < 0:
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        return jsonify({"error": "Invalid price format"}), 400
+
+    try:
+        # Create product (no warehouse_id here)
+        product = Product(
+            name=data['name'],
+            sku=data['sku'],
+            price=price
+        )
+        db.session.add(product)
+        db.session.flush()  # get product.id before commit
+
+        # Check for existing inventory record (shouldn't exist)
+        existing_inventory = Inventory.query.filter_by(
+            product_id=product.id,
+            warehouse_id=data['warehouse_id']
+        ).first()
+        if existing_inventory:
+            return jsonify({"error": "Inventory already exists for this product in this warehouse"}), 409
+
+        # Add inventory record
+        inventory = Inventory(
+            product_id=product.id,
+            warehouse_id=data['warehouse_id'],
+            quantity=data['initial_quantity']
+        )
+        db.session.add(inventory)
+
+        db.session.commit()
+
+        return jsonify({"message": "Product created", "product_id": product.id}), 201
+
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Database integrity error"}), 500
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+
+ Bonus (Suggestions)
+
+    Add schema validation using libraries like Marshmallow or Pydantic.
+
+    Use custom exceptions for cleaner error handling.
+
+    Add logging for traceability.
+
+    Consider background job queue if this endpoint needs to trigger downstream syncs.
+
+
+2.Part 2: Database Design (25 minutes)
+Based on the requirements below, design a database schema. Note: These requirements
+are intentionally incomplete - you should identify what's missing.
+
+companies:
+
+CREATE TABLE companies (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL UNIQUE
+);
+
+🏭 warehouses:
+
+CREATE TABLE warehouses (
+    id SERIAL PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    location TEXT,
+    UNIQUE (company_id, name) -- Prevent duplicate warehouse names within a company
+);
+
+products:
+
+CREATE TABLE products (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    sku VARCHAR(100) NOT NULL UNIQUE,
+    price NUMERIC(10,2) NOT NULL CHECK (price >= 0),
+    is_bundle BOOLEAN DEFAULT FALSE
+);
+
+
+product_bundles:
+
+CREATE TABLE product_bundles (
+    bundle_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    component_id INTEGER NOT NULL REFERENCES products(id),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (bundle_id, component_id)
+);
+
+
+suppliers:
+
+CREATE TABLE suppliers (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    contact_info TEXT
+);
+
+product_suppliers:
+
+CREATE TABLE product_suppliers (
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    PRIMARY KEY (product_id, supplier_id)
+);
+
+inventory:
+
+CREATE TABLE inventory (
+    id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id) ON DELETE CASCADE,
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    UNIQUE (product_id, warehouse_id)
+);
+
+inventory_movements:
+
+CREATE TABLE inventory_movements (
+    id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+    quantity_change INTEGER NOT NULL,
+    reason VARCHAR(255), -- e.g. "restock", "sale", "transfer"
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+
+2. Gaps / Questions for Product Team
+
+To complete this schema confidently, we need answers to:
+
+    Do companies share products, or is product scope company-specific?
+
+        If company-specific, we need a company_id on products.
+
+    Should we support units of measurement (e.g. kg, liters)?
+
+        Impacts how inventory and bundles are calculated.
+
+    Do bundles get stocked, or only calculated on-the-fly from components?
+
+        Determines if bundles need inventory or only virtual representation.
+
+    Should we support product variants (e.g., size/color)?
+
+        Might need a product_variants table.
+
+    Should inventory changes be reversible (e.g., transactions/rollbacks)?
+
+        Could influence adding a ledger/transaction model.
+
+    Do suppliers have lead times, costs, or contracts per product?
+
+        This may need more attributes in product_suppliers.
+
+    Is multi-currency pricing needed?
+
+        Important for global companies.
+
+    Do you want to track who made each inventory change?
+
+        We might need user_id (audit trail).
+
+    Should warehouses support zones/bins/shelves?
+
+        Affects granularity of inventory.
+
+    How to handle soft deletes?
+
+
+3. Design Decisions Explained
+a. Design Element: Separate inventory & movement tables	
+Justification: Keeps live inventory fast and enables full audit/history inventory_movements.
+
+b. Design Element: Composite unique constraints	
+Justification: Prevents duplicate products per warehouse or suppliers per product.
+
+c.Design Element: product_bundles	
+Justification: Handles many-to-many self-referencing for bundle relationships.
+
+d.Design Element: Surrogate PKs (IDs)	
+Justification: Simplifies foreign key handling across tables.
+
+e.Design Element: sku as UNIQUE	
+Justification: Enforces platform-wide SKU uniqueness.
+
+f.Design Element: Foreign keys with ON DELETE CASCADE	
+Justification: Ensures cleanup of child records when a parent is deleted.
+
+g.Design Element: NUMERIC(10,2) for price	
+Justification: Handles monetary precision reliably.
+
+h.Design Element: is_bundle flag	
+Justification: Allows quick lookup to distinguish bundles vs normal products.
+
+i.Design Element: quantity_change in movements	
+Justification: Simple and flexible: can be negative for removals, positive for restocks
+
+
+Part 3: API Implementation (35 minutes)
+Implement an endpoint that returns low-stock alerts for a company.
+Business Rules (discovered through previous questions):
+● Low stock threshold varies by product type
+
+● Only alert for products with recent sales activity
+● Must handle multiple warehouses per company
+● Include supplier information for reordering
+Endpoint Specification:
+GET /api/companies/{company_id}/alerts/low-stock
+
+ 1. Assumptions
+
+Before writing the code, we need to make some assumptions about the data model and logic:
+📦 Assumed Tables / Columns
+
+Table: products
+Fields: id, name, sku, is_bundle, low_stock_threshold
+
+Table: inventory
+Fields: product_id, warehouse_id, quantity
+
+Table: warehouses
+Fields : id, company_id, name
+
+Table: inventory_movements
+Fields: product_id, warehouse_id, quantity_change, created_at, reason
+
+ Business Rules (from prompt and assumptions)
+
+    A product is low stock if inventory.quantity < products.low_stock_threshold.
+
+    Only include products with recent sales (e.g., sales in the last 30 days).
+
+        We'll assume sales are tracked in inventory_movements with reason = "sale".
+
+    A product can be in multiple warehouses.
+
+    Each product has at least one supplier.
+
+
+2. API Implementation
+
+from flask import Flask, jsonify, request
+from sqlalchemy import func, and_, desc
+from datetime import datetime, timedelta
+from models import db, Product, Warehouse, Inventory, InventoryMovement, Supplier, ProductSupplier
+
+app = Flask(__name__)
+
+@app.route('/api/companies/<int:company_id>/alerts/low-stock', methods=['GET'])
+def low_stock_alerts(company_id):
+    try:
+        # Define recent sales window (e.g., 30 days)
+        sales_cutoff = datetime.utcnow() - timedelta(days=30)
+
+        # Subquery: Get all warehouses for the company
+        warehouses = db.session.query(Warehouse).filter_by(company_id=company_id).subquery()
+
+        # Subquery: Get recent sales by product + warehouse
+        recent_sales = db.session.query(
+            InventoryMovement.product_id,
+            InventoryMovement.warehouse_id,
+            func.sum(-InventoryMovement.quantity_change).label('total_sold'),  # negate to get positive number
+            func.count().label('sales_days')
+        ).filter(
+            InventoryMovement.reason == 'sale',
+            InventoryMovement.created_at >= sales_cutoff
+        ).group_by(
+            InventoryMovement.product_id,
+            InventoryMovement.warehouse_id
+        ).subquery()
+
+        # Join inventory, products, and warehouses, filter by low stock and recent sales
+        results = db.session.query(
+            Product.id.label("product_id"),
+            Product.name.label("product_name"),
+            Product.sku,
+            warehouses.c.id.label("warehouse_id"),
+            warehouses.c.name.label("warehouse_name"),
+            Inventory.quantity.label("current_stock"),
+            Product.low_stock_threshold.label("threshold"),
+            recent_sales.c.total_sold,
+            recent_sales.c.sales_days
+        ).join(
+            Inventory, Inventory.product_id == Product.id
+        ).join(
+            warehouses, Inventory.warehouse_id == warehouses.c.id
+        ).join(
+            recent_sales,
+            and_(
+                recent_sales.c.product_id == Product.id,
+                recent_sales.c.warehouse_id == Inventory.warehouse_id
+            )
+        ).filter(
+            Inventory.quantity < Product.low_stock_threshold
+        ).all()
+
+        alerts = []
+        product_supplier_map = {}  # cache suppliers to avoid duplicate queries
+
+        for row in results:
+            avg_daily_sales = row.total_sold / max(row.sales_days, 1)
+            days_until_stockout = (
+                row.current_stock / avg_daily_sales if avg_daily_sales > 0 else None
+            )
+
+            # Fetch supplier (assume 1 supplier per product for simplicity)
+            supplier = product_supplier_map.get(row.product_id)
+            if not supplier:
+                supplier = db.session.query(Supplier).join(ProductSupplier).filter(
+                    ProductSupplier.product_id == row.product_id
+                ).first()
+                product_supplier_map[row.product_id] = supplier
+
+            alerts.append({
+                "product_id": row.product_id,
+                "product_name": row.product_name,
+                "sku": row.sku,
+                "warehouse_id": row.warehouse_id,
+                "warehouse_name": row.warehouse_name,
+                "current_stock": row.current_stock,
+                "threshold": row.threshold,
+                "days_until_stockout": int(days_until_stockout) if days_until_stockout is not None else None,
+                "supplier": {
+                    "id": supplier.id if supplier else None,
+                    "name": supplier.name if supplier else None,
+                    "contact_email": supplier.contact_email if supplier else None
+                }
+            })
+
+        return jsonify({
+            "alerts": alerts,
+            "total_alerts": len(alerts)
+        }), 200
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+3. Edge Cases Handled
+Edge Case : Product has no recent sales.
+Handling: Not included in recent_sales join
+
+Edge Case: Division by zero in daily sales.
+Handling: Handled with max(sales_days, 1) and conditionally set None
+
+Edge Case : Product has no supplier.
+Handling: Supplier fields return null
+
+Edge Case: Company has no warehouses or data.
+Handling: Returns empty alerts array
